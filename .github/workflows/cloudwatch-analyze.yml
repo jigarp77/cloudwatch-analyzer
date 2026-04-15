@@ -1,0 +1,303 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CloudWatch AI Incident Analyzer — GitHub Actions Workflow
+#
+# Required GitHub Secrets  (Settings → Secrets and variables → Actions):
+#   ANTHROPIC_API_KEY       Anthropic API key
+#   AWS_ACCESS_KEY_ID       AWS key ID  (needs CW Logs + Metrics + SSM read)
+#   AWS_SECRET_ACCESS_KEY   Matching AWS secret key
+#
+# Three ways to trigger:
+#   1. Manual   — Actions → "CloudWatch AI Incident Analyzer" → Run workflow
+#   2. API call — POST to /repos/{owner}/{repo}/actions/workflows/…/dispatches
+#   3. Alarm    — CloudWatch Alarm → SNS → Lambda → repository_dispatch
+#                 (Lambda payload example in README.md)
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: CloudWatch AI Incident Analyzer
+
+on:
+
+  # ── 1. Manual trigger ───────────────────────────────────────────────────────
+  workflow_dispatch:
+    inputs:
+      description:
+        description: 'Incident description (plain English)'
+        required: true
+        type: string
+      incident_time:
+        description: 'UTC time of incident  YYYY-MM-DD HH:MM:SS  (blank = now)'
+        required: false
+        type: string
+        default: ''
+      log_groups:
+        description: 'Comma-separated CloudWatch log group names'
+        required: true
+        type: string
+      region:
+        description: 'AWS region'
+        required: false
+        type: choice
+        options:
+          - us-east-1
+          - us-east-2
+          - us-west-1
+          - us-west-2
+          - eu-west-1
+          - eu-west-2
+          - eu-central-1
+          - ap-southeast-1
+          - ap-southeast-2
+          - ap-northeast-1
+          - ap-south-1
+        default: us-east-1
+      window_minutes:
+        description: 'Minutes to search before/after incident time'
+        required: false
+        type: choice
+        options: ['30','15','60','120','240']
+        default: '30'
+      services:
+        description: 'Optional comma-separated service hints  (e.g. ECS,RDS,ALB)'
+        required: false
+        type: string
+        default: ''
+      ec2_instance_id:
+        description: 'Optional EC2 instance ID  (e.g. i-0abc…)  — enables Metrics + SSM'
+        required: false
+        type: string
+        default: ''
+      skip_ssm:
+        description: 'If EC2 ID set: collect metrics only, skip SSM Run Command'
+        required: false
+        type: boolean
+        default: false
+      fail_on_severity:
+        description: 'Fail workflow when severity reaches this level'
+        required: false
+        type: choice
+        options: [critical, high, medium, never]
+        default: critical
+
+  # ── 2. Repository dispatch (from Lambda / external system) ─────────────────
+  # Example curl to trigger:
+  #   curl -X POST \
+  #     -H "Authorization: Bearer $GH_TOKEN" \
+  #     -H "Accept: application/vnd.github+json" \
+  #     https://api.github.com/repos/OWNER/REPO/dispatches \
+  #     -d '{
+  #       "event_type": "cloudwatch-incident",
+  #       "client_payload": {
+  #         "description":    "ALB 5xx spike on /api/orders",
+  #         "incident_time":  "2024-01-15 09:30:00",
+  #         "log_groups":     "/ecs/orders-svc,/aws/rds/orders/slowquery",
+  #         "region":         "us-east-1",
+  #         "window_minutes": "30",
+  #         "ec2_instance_id": "",
+  #         "fail_on_severity": "high"
+  #       }
+  #     }'
+  repository_dispatch:
+    types: [cloudwatch-incident]
+
+permissions:
+  contents: read
+  issues:   write   # needed for the auto-create-issue job
+
+jobs:
+
+  # ── Main analysis job ───────────────────────────────────────────────────────
+  analyze:
+    name: Analyze Incident
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    outputs:
+      severity:   ${{ steps.extract.outputs.severity }}
+      root_cause: ${{ steps.extract.outputs.root_cause }}
+      category:   ${{ steps.extract.outputs.category }}
+
+    env:
+      ANTHROPIC_API_KEY:     ${{ secrets.ANTHROPIC_API_KEY }}
+      AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+    steps:
+
+      # ── Checkout ─────────────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Resolve inputs (handles both trigger types) ───────────────────────
+      - name: Resolve inputs
+        id: inputs
+        run: |
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            DESC="${{ github.event.client_payload.description }}"
+            TIME="${{ github.event.client_payload.incident_time }}"
+            LOGS="${{ github.event.client_payload.log_groups }}"
+            REG="${{ github.event.client_payload.region || 'us-east-1' }}"
+            WIN="${{ github.event.client_payload.window_minutes || '30' }}"
+            SVC="${{ github.event.client_payload.services || '' }}"
+            EC2="${{ github.event.client_payload.ec2_instance_id || '' }}"
+            SSM="false"
+            FAIL="${{ github.event.client_payload.fail_on_severity || 'critical' }}"
+          else
+            DESC="${{ inputs.description }}"
+            TIME="${{ inputs.incident_time }}"
+            LOGS="${{ inputs.log_groups }}"
+            REG="${{ inputs.region }}"
+            WIN="${{ inputs.window_minutes }}"
+            SVC="${{ inputs.services }}"
+            EC2="${{ inputs.ec2_instance_id }}"
+            SSM="${{ inputs.skip_ssm }}"
+            FAIL="${{ inputs.fail_on_severity }}"
+          fi
+
+          # Default time to now if blank
+          if [ -z "$TIME" ]; then
+            TIME="$(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "::notice::No incident_time provided — using current UTC: $TIME"
+          fi
+
+          # Validate required
+          [ -z "$DESC" ] && { echo "::error::description is required"; exit 1; }
+          [ -z "$LOGS" ] && { echo "::error::log_groups is required";  exit 1; }
+
+          {
+            echo "description=$DESC"
+            echo "incident_time=$TIME"
+            echo "log_groups=$LOGS"
+            echo "region=$REG"
+            echo "window=$WIN"
+            echo "services=$SVC"
+            echo "ec2=$EC2"
+            echo "skip_ssm=$SSM"
+            echo "fail_on=$FAIL"
+          } >> "$GITHUB_OUTPUT"
+
+          # Write to Job Summary header
+          {
+            echo "## 🔍 Incident"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Description | $DESC |"
+            echo "| Time (UTC) | \`$TIME\` |"
+            echo "| Window | ±${WIN} min |"
+            echo "| Log Groups | \`$LOGS\` |"
+            echo "| Region | $REG |"
+            [ -n "$EC2" ] && echo "| EC2 Instance | \`$EC2\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Python setup ─────────────────────────────────────────────────────────
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ── Run analyzer ─────────────────────────────────────────────────────────
+      - name: Run CloudWatch AI Analyzer
+        id: run
+        run: |
+          mkdir -p reports
+
+          EXTRA_FLAGS=""
+          [ "${{ steps.inputs.outputs.skip_ssm }}" = "true" ] && EXTRA_FLAGS="$EXTRA_FLAGS --skip-ssm"
+          [ -n "${{ steps.inputs.outputs.ec2 }}" ]            && EXTRA_FLAGS="$EXTRA_FLAGS --ec2-instance-id ${{ steps.inputs.outputs.ec2 }}"
+
+          python cloudwatch_ai_analyzer.py \
+            --description   "${{ steps.inputs.outputs.description }}" \
+            --incident-time "${{ steps.inputs.outputs.incident_time }}" \
+            --log-groups    "${{ steps.inputs.outputs.log_groups }}" \
+            --region        "${{ steps.inputs.outputs.region }}" \
+            --window        "${{ steps.inputs.outputs.window }}" \
+            --services      "${{ steps.inputs.outputs.services }}" \
+            --output-dir    "reports" \
+            --output-format both \
+            --fail-on       "${{ steps.inputs.outputs.fail_on }}" \
+            $EXTRA_FLAGS
+
+      # ── Add full Markdown report to Job Summary ───────────────────────────
+      - name: Publish to Job Summary
+        if: always()
+        run: |
+          MD=$(ls reports/*.md 2>/dev/null | head -1)
+          if [ -n "$MD" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            cat "$MD" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # ── Upload reports as downloadable artefacts ──────────────────────────
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: incident-analysis-${{ github.run_number }}
+          path: reports/
+          retention-days: 30
+
+      # ── Extract severity for downstream jobs ─────────────────────────────
+      - name: Extract severity
+        if: always()
+        id: extract
+        run: |
+          JSON=$(ls reports/*.json 2>/dev/null | head -1)
+          if [ -n "$JSON" ]; then
+            SEV=$(python3 -c "import json; d=json.load(open('$JSON')); print(d['analysis'].get('severity','unknown'))")
+            RCA=$(python3 -c "import json; d=json.load(open('$JSON')); print(d['analysis'].get('rootCause','N/A'))")
+            CAT=$(python3 -c "import json; d=json.load(open('$JSON')); print(d['analysis'].get('rootCauseCategory',''))")
+            echo "severity=$SEV"   >> "$GITHUB_OUTPUT"
+            echo "root_cause=$RCA" >> "$GITHUB_OUTPUT"
+            echo "category=$CAT"   >> "$GITHUB_OUTPUT"
+            echo "::notice title=Severity::$SEV"
+            echo "::notice title=Root Cause::$RCA"
+          fi
+
+  # ── Auto-create GitHub Issue for high / critical incidents ─────────────────
+  create-issue:
+    name: Open Incident Issue
+    runs-on: ubuntu-latest
+    needs: analyze
+    # Run only when severity warrants it
+    if: |
+      always() && (
+        needs.analyze.outputs.severity == 'critical' ||
+        needs.analyze.outputs.severity == 'high'
+      )
+    permissions:
+      issues: write
+    steps:
+      - name: Create GitHub Issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sev       = '${{ needs.analyze.outputs.severity }}';
+            const rootCause = '${{ needs.analyze.outputs.root_cause }}';
+            const category  = '${{ needs.analyze.outputs.category }}';
+            const runUrl    = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              title: `[${sev.toUpperCase()}] Incident — ${{ needs.analyze.outputs.description || 'see report' }}`,
+              body: [
+                `## 🚨 Incident Detected`,
+                ``,
+                `| Field | Value |`,
+                `|-------|-------|`,
+                `| **Severity** | \`${sev.toUpperCase()}\` |`,
+                `| **Category** | \`${category}\` |`,
+                `| **Root Cause** | ${rootCause} |`,
+                `| **Time (UTC)** | \`${{ needs.analyze.outputs.incident_time || '' }}\` |`,
+                `| **Analysis** | [View full report in Actions](${runUrl}) |`,
+                ``,
+                `## Next Steps`,
+                `1. Review the full analysis report linked above`,
+                `2. Download the JSON / Markdown artefacts`,
+                `3. Follow the Immediate Actions in the report`,
+              ].join('\n'),
+              labels: ['incident', `severity:${sev}`, 'needs-triage'],
+            });
